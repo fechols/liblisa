@@ -11,7 +11,7 @@ use crate::encoding::bitpattern::{FlowInputLocation, FlowOutputLocation, FlowVal
 use crate::instr::Instruction;
 use crate::semantics::{ARG_NAMES, Computation};
 use crate::state::{Area, SystemState};
-use crate::value::{OwnedValue, Value};
+use crate::value::{AsValue, OwnedValue, Value};
 
 mod accesses;
 mod address_computation;
@@ -174,7 +174,24 @@ impl<A: Arch, C> Dataflows<A, C> {
             .map(|access| Area::new(access.compute_address(state), access.size.end))
     }
 
+    /// Returns the memory areas read or written by these dataflows.
+    /// Immediate value references in address computations are resolved to `part_values`,
+    /// the part values extracted from the instruction.
+    pub fn extract_memory_areas_with_parts<'a>(
+        &'a self, state: &'a SystemState<A>, part_values: &'a [u64],
+    ) -> impl Iterator<Item = Area> + 'a {
+        self.addresses
+            .iter()
+            .map(move |access| Area::new(access.compute_address_with_parts(state, part_values), access.size.end))
+    }
+
     /// Executes the dataflows on `state`, modifying the `state`.
+    ///
+    /// Panics if any dataflow references an immediate value. Dataflows obtained from
+    /// [`Encoding::instantiate`](super::Encoding::instantiate) never do; for dataflows that still
+    /// contain immediate references (for example from
+    /// [`Encoding::instantiate_partially`](super::Encoding::instantiate_partially)),
+    /// use [`Self::execute_with_parts`].
     pub fn execute(&self, state: &mut SystemState<A>)
     where
         C: Computation,
@@ -214,6 +231,113 @@ impl<A: Arch, C> Dataflows<A, C> {
                     OwnedValue::Bytes(b) => Value::Bytes(b),
                 },
             );
+        }
+    }
+
+    /// Executes the dataflows on `state`, modifying the `state`, resolving immediate value
+    /// references to `part_values` (the part values extracted from the instruction, see
+    /// `Encoding::extract_parts`).
+    ///
+    /// This differs from [`Self::execute`] in two ways that matter when the dataflows are
+    /// evaluated against a state that was not constructed from these exact memory accesses:
+    ///
+    /// - Memory outputs are written by *address*: the address of each memory access is
+    ///   computed from `state` and `part_values`, and the bytes are stored into every
+    ///   memory entry of `state` that contains that address. [`Self::execute`] instead
+    ///   writes memory output `n` into memory entry `n`, which requires the memory layout
+    ///   of `state` to match the access list one-to-one.
+    /// - Register outputs whose computed value equals the register's value before
+    ///   execution are skipped. When two outputs alias the same register (e.g.
+    ///   `xadd eax, eax` has one output writing `eax + eax` and another writing the
+    ///   original `eax`), the declaration order of the outputs would otherwise decide
+    ///   which write wins; skipping the identity write preserves the non-identity
+    ///   sibling's result. For non-aliased outputs this is a no-op.
+    ///
+    /// Panics if any output has no computation, or if an immediate reference has no
+    /// corresponding entry in `part_values`.
+    pub fn execute_with_parts(&self, state: &mut SystemState<A>, part_values: &[u64])
+    where
+        C: Computation,
+    {
+        let memory_addresses = self
+            .addresses
+            .iter()
+            .map(|access| access.compute_address_with_parts(state, part_values).as_u64())
+            .collect::<Vec<_>>();
+
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|flow| {
+                let inputs = flow
+                    .inputs
+                    .iter()
+                    .map(|input| match input {
+                        Source::Dest(dest) => state.get_dest(dest),
+                        Source::Imm(n) => match part_values.get(*n) {
+                            Some(value) => Value::Num(*value),
+                            None => panic!(
+                                "No value provided for immediate {n} ({} part values given)",
+                                part_values.len()
+                            ),
+                        },
+                        Source::Const {
+                            value, ..
+                        } => Value::Num(*value),
+                    })
+                    .collect::<Vec<_>>();
+                let computation = flow
+                    .computation
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("Output {:?} has no computation", flow.target));
+                let output = computation.evaluate(&inputs);
+                trace!("{:X?} with {} -> {:X?}", inputs, computation.display(ARG_NAMES), output);
+
+                let original = state.get_dest(&flow.target).to_owned_value();
+                (flow.target, output, original)
+            })
+            .collect::<Vec<_>>();
+
+        for (target, value, original) in outputs {
+            match target {
+                Dest::Reg(..) if value == original => (),
+                Dest::Mem(index, size) => {
+                    let addr = memory_addresses[index];
+                    let num_bytes = size.num_bytes();
+                    let bytes = match &value {
+                        OwnedValue::Num(n) => (0..num_bytes).map(|j| (n >> (j * 8)) as u8).collect::<Vec<_>>(),
+                        OwnedValue::Bytes(b) => b[..num_bytes.min(b.len())].to_vec(),
+                    };
+
+                    let mut written = false;
+                    for entry in 0..state.memory().len() {
+                        let (base, _, data) = state.memory().get(entry);
+                        let base = base.as_u64();
+                        if addr >= base && addr < base + data.len() as u64 {
+                            let offset = (addr - base) as usize + size.start_byte;
+                            state.memory_mut().get_mut(entry).modify_data(|data| {
+                                for (j, &byte) in bytes.iter().enumerate() {
+                                    if let Some(slot) = data.get_mut(offset + j) {
+                                        *slot = byte;
+                                    }
+                                }
+                            });
+                            written = true;
+                        }
+                    }
+
+                    if !written {
+                        log::warn!("Memory output {target:?} writes to address {addr:X}, which is not mapped in the state");
+                    }
+                },
+                _ => state.set_dest(
+                    &target,
+                    &match &value {
+                        OwnedValue::Num(n) => Value::Num(*n),
+                        OwnedValue::Bytes(b) => Value::Bytes(b),
+                    },
+                ),
+            }
         }
     }
 
@@ -445,5 +569,148 @@ impl<A: Arch, C: Computation> Display for Dataflows<A, C> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::arch::CpuState;
+    use crate::arch::fake::FakeReg::*;
+    use crate::arch::fake::{FakeArch, FakeReg, FakeState};
+    use crate::encoding::dataflows::{
+        AccessKind, AddressComputation, Dataflow, Dataflows, Dest, Inputs, MemoryAccess, MemoryAccesses, Size, Source,
+    };
+    use crate::instr::Instruction;
+    use crate::state::{Addr, MemoryState, Permissions, SystemState};
+    use crate::value::{MutValue, Value};
+
+    fn set_reg(state: &mut SystemState<FakeArch>, reg: FakeReg, value: u64) {
+        state.cpu_mut().modify_reg(reg, |v| match v {
+            MutValue::Num(n) => *n = value,
+            MutValue::Bytes(_) => unreachable!(),
+        });
+    }
+
+    /// `R0 := R1 + imm0; mem[imm0] := R1`, where `imm0` is the first immediate part of the instruction.
+    fn dataflows_with_immediate() -> Dataflows<FakeArch, AddressComputation> {
+        Dataflows {
+            addresses: MemoryAccesses {
+                instr: Instruction::new(&[0x00]),
+                memory: vec![MemoryAccess {
+                    kind: AccessKind::InputOutput,
+                    inputs: Inputs::sorted(vec![Source::Imm(0)]),
+                    size: 1..1,
+                    calculation: AddressComputation::unscaled_sum(1),
+                    alignment: 1,
+                }],
+                use_trap_flag: false,
+            },
+            outputs: vec![
+                Dataflow {
+                    target: Dest::Reg(R0, Size::qword()),
+                    inputs: Inputs::sorted(vec![Dest::Reg(R1, Size::qword()).into(), Source::Imm(0)]),
+                    computation: Some(AddressComputation::unscaled_sum(2)),
+                    unobservable_external_inputs: false,
+                },
+                Dataflow {
+                    target: Dest::Mem(0, Size::new(0, 0)),
+                    inputs: Inputs::sorted(vec![Dest::Reg(R1, Size::qword()).into()]),
+                    computation: Some(AddressComputation::unscaled_sum(1)),
+                    unobservable_external_inputs: false,
+                },
+            ],
+            found_dependent_bytes: false,
+        }
+    }
+
+    fn state_with_r1(r1: u64, memory: MemoryState) -> SystemState<FakeArch> {
+        let mut state = SystemState::new(FakeState::default(), memory);
+        set_reg(&mut state, R1, r1);
+        state
+    }
+
+    #[test]
+    fn execute_with_parts_resolves_immediates() {
+        let dataflows = dataflows_with_immediate();
+        // Two entries cover the written address; both must observe the write.
+        let mut state = state_with_r1(
+            5,
+            MemoryState::new(
+                [
+                    (Addr::new(0x1000), Permissions::ReadWrite, vec![0; 8]),
+                    (Addr::new(0x0ffc), Permissions::ReadWrite, vec![0; 8]),
+                    (Addr::new(0x2000), Permissions::ReadWrite, vec![0; 8]),
+                ]
+                .into_iter(),
+            ),
+        );
+
+        assert_eq!(
+            dataflows
+                .extract_memory_areas_with_parts(&state, &[0x1000])
+                .next()
+                .unwrap()
+                .start_addr(),
+            Addr::new(0x1000)
+        );
+
+        dataflows.execute_with_parts(&mut state, &[0x1000]);
+
+        assert_eq!(state.get_dest(&Dest::Reg(R0, Size::qword())), Value::Num(0x1005));
+        assert_eq!(state.memory().get(0).2, vec![5, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(state.memory().get(1).2, vec![0, 0, 0, 0, 5, 0, 0, 0]);
+        assert_eq!(state.memory().get(2).2, vec![0; 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "no value provided for immediate 0")]
+    fn execute_with_parts_requires_all_immediates() {
+        let dataflows = dataflows_with_immediate();
+        let mut state = state_with_r1(5, MemoryState::new(std::iter::empty()));
+        dataflows.execute_with_parts(&mut state, &[]);
+    }
+
+    #[test]
+    fn execute_with_parts_skips_identity_writes_to_aliased_registers() {
+        // Two outputs target R0: `R0 := R0 + R1` and `R0 := R0` (the model of e.g. `xadd eax, eax`).
+        // The result must not depend on the declaration order of the outputs.
+        let make = |identity_first: bool| {
+            let sum = Dataflow {
+                target: Dest::Reg(R0, Size::qword()),
+                inputs: Inputs::sorted(vec![Dest::Reg(R0, Size::qword()).into(), Dest::Reg(R1, Size::qword()).into()]),
+                computation: Some(AddressComputation::unscaled_sum(2)),
+                unobservable_external_inputs: false,
+            };
+            let identity = Dataflow {
+                target: Dest::Reg(R0, Size::qword()),
+                inputs: Inputs::sorted(vec![Dest::Reg(R0, Size::qword()).into()]),
+                computation: Some(AddressComputation::unscaled_sum(1)),
+                unobservable_external_inputs: false,
+            };
+            Dataflows::<FakeArch, AddressComputation> {
+                addresses: MemoryAccesses {
+                    instr: Instruction::new(&[0x00]),
+                    memory: Vec::new(),
+                    use_trap_flag: false,
+                },
+                outputs: if identity_first {
+                    vec![identity, sum]
+                } else {
+                    vec![sum, identity]
+                },
+                found_dependent_bytes: false,
+            }
+        };
+
+        for identity_first in [false, true] {
+            let mut state = state_with_r1(3, MemoryState::new(std::iter::empty()));
+            set_reg(&mut state, R0, 10);
+            make(identity_first).execute_with_parts(&mut state, &[]);
+            assert_eq!(
+                state.get_dest(&Dest::Reg(R0, Size::qword())),
+                Value::Num(13),
+                "identity_first={identity_first}"
+            );
+        }
     }
 }

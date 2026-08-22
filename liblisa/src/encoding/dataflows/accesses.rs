@@ -115,8 +115,17 @@ impl<A: Arch> MemoryAccess<A> {
     }
 
     /// Computes the address that this memory access will access, given the provided CPU state.
+    ///
+    /// Panics if the address computation references an immediate value.
+    /// Use [`Self::compute_address_with_parts`] for accesses whose address depends on immediate values.
     pub fn compute_address(&self, state: &SystemState<A>) -> Addr {
         Addr::new(self.calculation.compute(&self.inputs, state))
+    }
+
+    /// Computes the address that this memory access will access, given the provided CPU state.
+    /// Immediate value references are resolved to `part_values`, the part values extracted from the instruction.
+    pub fn compute_address_with_parts(&self, state: &SystemState<A>, part_values: &[u64]) -> Addr {
+        Addr::new(self.calculation.compute_with_parts(&self.inputs, state, part_values))
     }
 
     /// Returns true if the memory address is fixed or only dependent on immediate values in the instruction.

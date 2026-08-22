@@ -658,8 +658,19 @@ impl Computation for AddressComputation {
 
 impl AddressComputation {
     /// Computes the address accessed by the instruction when executed on `state`, given that the computation uses `inputs`.
+    ///
+    /// Panics if `inputs` contains an immediate value reference.
+    /// Use [`Self::compute_with_parts`] to evaluate computations that reference immediate values.
     #[inline]
     pub fn compute<A: Arch>(&self, inputs: &Inputs<A>, state: &SystemState<A>) -> u64 {
+        self.compute_with_parts(inputs, state, &[])
+    }
+
+    /// Computes the address accessed by the instruction when executed on `state`, given that the computation uses `inputs`.
+    /// Immediate value references (`Source::Imm(n)`) are resolved to `part_values[n]`,
+    /// which should contain the part values extracted from the instruction (see `Encoding::extract_parts`).
+    #[inline]
+    pub fn compute_with_parts<A: Arch>(&self, inputs: &Inputs<A>, state: &SystemState<A>, part_values: &[u64]) -> u64 {
         let mut sum = 0u64;
         for (input, shift) in inputs.iter().zip(self.terms.iter()) {
             let v = match input {
@@ -670,9 +681,13 @@ impl AddressComputation {
                 Source::Const {
                     value, ..
                 } => *value,
-                Source::Imm {
-                    ..
-                } => panic!("Cannot evaluate an expression that contains immediate value references"),
+                Source::Imm(n) => match part_values.get(*n) {
+                    Some(value) => *value,
+                    None => panic!(
+                        "Cannot evaluate an expression that contains immediate value references: no value provided for immediate {n} ({} part values given)",
+                        part_values.len()
+                    ),
+                },
             };
 
             sum = sum.wrapping_add(shift.apply(v));
