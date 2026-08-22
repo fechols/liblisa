@@ -161,6 +161,11 @@ impl ObservationMapper for ObsMapper {
                 let v = core::ptr::read_volatile(addr);
                 core::ptr::write_volatile(addr, v);
             }
+
+            // The page was just mapped writable to populate it and is now remapped
+            // executable. `unmap_hint` flushes the TLB entry for the page, so the
+            // CPU cannot keep using the cached writable translation.
+            self.mapper.unmap_hint(page);
         }
 
         self.mapper.map_user_direct(frame, page, PageTableFlags::empty());

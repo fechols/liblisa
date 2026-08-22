@@ -10,7 +10,7 @@ unsafe fn msr_get(msr: u32) -> u64 {
     let a: u32;
     let b: u32;
     asm!(
-        "wrmsr",
+        "rdmsr",
         in("ecx") msr,
         out("edx") a,
         out("eax") b,

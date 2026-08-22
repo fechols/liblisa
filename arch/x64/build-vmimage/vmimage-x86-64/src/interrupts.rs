@@ -50,11 +50,11 @@ lazy_static! {
                 .set_stack_index(gdt::MAIN_INTERRUPT_HANDLER_IST_INDEX)
                 .set_privilege_level(PrivilegeLevel::Ring3);
             // 4: overflow
-            idt.invalid_opcode
+            idt.overflow
                 .set_handler_addr(VirtAddr::new((overflow_handler as *const ()) as u64))
                 .set_stack_index(gdt::MAIN_INTERRUPT_HANDLER_IST_INDEX);
             // 5: bounds range exceeded
-            idt.invalid_opcode
+            idt.bound_range_exceeded
                 .set_handler_addr(VirtAddr::new((bounds_handler as *const ()) as u64))
                 .set_stack_index(gdt::MAIN_INTERRUPT_HANDLER_IST_INDEX);
             // 6: invalid opcode
