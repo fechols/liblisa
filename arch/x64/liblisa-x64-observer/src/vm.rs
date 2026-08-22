@@ -93,6 +93,11 @@ pub struct VmObserver {
     num_to_discard: usize,
     max_len: usize,
 
+    // The XSAVE layout and CPU features reported by the guest at boot. They never change
+    // afterwards, so they are read once from the control frame instead of on every request.
+    cached_features: CpuFeatures,
+    cached_layout: Layout,
+
     // Keep a copy of the shared memory so it won't be deallocated while we're using it.
     _shmemcopy: Rc<Shmem>,
 }
@@ -309,6 +314,14 @@ impl<'a> ResultMemoryAccess<'a> {
         self.active.iter().map(|m| self.mapper.page(m.frame_index() as usize) as &_)
     }
 
+    /// Iterates over the active memory mappings as `(page start address, page contents)` pairs.
+    #[inline]
+    pub fn mappings(&'a self) -> impl Iterator<Item = (u64, &'a [u8])> {
+        self.active
+            .iter()
+            .map(|m| (m.page_start_addr(), self.mapper.page(m.frame_index() as usize) as &[u8]))
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.active.len()
@@ -518,6 +531,10 @@ impl Vm {
             // here would mean a host-side setup bug; fail loudly.
             let queue = unsafe { Queue::new(self.mem.as_ptr().add(index * self.queue_byte_size), self.queue_byte_size) }
                 .expect("num_command_frames must be non-zero; shared memory is not set up correctly");
+            let layout = queue.control_frame().xsave_layout().clone();
+            let features = CpuFeatures {
+                avx2: layout.avx256.available,
+            };
             VmObserver {
                 max_len: queue.num_command_frames() as usize - 1,
                 queue,
@@ -534,9 +551,19 @@ impl Vm {
                 },
                 active_time: Duration::ZERO,
                 waiting: 0,
+                cached_features: features,
+                cached_layout: layout,
                 _shmemcopy: self.mem.clone(),
             }
         })
+    }
+
+    /// Returns the process ID of the QEMU process running the VM.
+    ///
+    /// This allows callers to manage the VM process themselves, for example to `SIGSTOP` it
+    /// while no observations are needed so that an idle VM does not consume CPU time.
+    pub fn pid(&self) -> u32 {
+        self.process.id()
     }
 
     pub fn get_affinity(&self) -> nix::Result<CpuSet> {
@@ -634,17 +661,19 @@ impl VmObserver {
 
     #[inline]
     pub fn layout(&self) -> Layout {
-        self.queue.control_frame().xsave_layout().clone()
+        self.cached_layout.clone()
+    }
+
+    /// Returns the CPU features reported by the guest.
+    #[inline]
+    pub fn features(&self) -> CpuFeatures {
+        self.cached_features
     }
 
     fn enqueue_command_unchecked<R: ObservationRequest>(&mut self, request: &mut R) {
         debug_assert!(!self.queue_full());
 
-        let features = CpuFeatures {
-            avx2: self.layout().avx256.available,
-        };
-
-        let xsave_layout = self.queue.control_frame().xsave_layout().clone();
+        let features = self.cached_features;
         let frame = self.queue.command_frame(self.next_command_frame as usize);
         let extended_regs = &mut frame.extended_regs;
 
@@ -656,7 +685,7 @@ impl VmObserver {
             DebugRegsWriter(&mut frame.debug_regs),
             ExtendedRegsWriter {
                 regs: extended_regs,
-                offsets: &xsave_layout,
+                offsets: &self.cached_layout,
                 xstate_bv: 0,
             },
             &mut PageAllocator {
@@ -793,6 +822,85 @@ impl VmObserver {
         }
     }
 
+    /// Executes `requests` and writes each result directly into `output`, in request order.
+    ///
+    /// This is equivalent to collecting [`Self::batch_iter`] into a `Vec`, but avoids the
+    /// intermediate move of every result. Results are written through
+    /// [`ObservationRequest::result_into`].
+    ///
+    /// Returns the number of results written. Requests beyond `output.len()` are still
+    /// executed, but their results are dropped.
+    pub fn batch_execute_into<R: ObservationRequest>(
+        &mut self, requests: impl Iterator<Item = R>, output: &mut [std::mem::MaybeUninit<R::Result>],
+    ) -> usize {
+        // If the queue is filled with entries that we are going to discard,
+        // make place for at least one new observation in the queue.
+        while self.num_to_discard > 0 {
+            while let Some((..)) = self.receive_result_unchecked() {
+                self.num_to_discard -= 1;
+                if self.num_to_discard == 0 {
+                    break
+                }
+            }
+
+            if !self.queue_full() {
+                break
+            } else {
+                self.spinwait_step();
+            }
+        }
+
+        let features = self.cached_features;
+        let mut requests = requests.fuse();
+        let mut queue = VecDeque::new();
+        let mut written = 0;
+
+        loop {
+            while !self.queue_full() {
+                if let Some(mut request) = requests.next() {
+                    self.enqueue_command_unchecked(&mut request);
+                    queue.push_back(request);
+                } else {
+                    break
+                }
+            }
+
+            if queue.is_empty() {
+                break
+            }
+
+            let num_to_discard = self.num_to_discard;
+            if let Some((result, page_mapper)) = self.receive_result_unchecked() {
+                if num_to_discard > 0 {
+                    // A result of a request that was discarded before this batch started.
+                    self.num_to_discard -= 1;
+                    continue
+                }
+
+                let request = queue.pop_front().unwrap();
+                if let Some(out) = output.get_mut(written) {
+                    let memory = ResultMemoryAccess {
+                        mapper: page_mapper,
+                        active: result.memory_mappings.active(),
+                    };
+                    request.result_into(
+                        features,
+                        &result.gpregs,
+                        &result.debug_regs,
+                        &result.extended_regs,
+                        memory,
+                        out,
+                    );
+                    written += 1;
+                }
+            } else {
+                self.spinwait_step();
+            }
+        }
+
+        written
+    }
+
     pub fn debug_dump(&self) {
         println!("Active time: {:?}", self.active_time);
     }
@@ -831,6 +939,20 @@ pub trait ObservationRequest {
         self, features: CpuFeatures, gpregs: &GpRegs, debug_regs: &DebugRegs, extended_regs: &ExtendedRegs,
         memory: ResultMemoryAccess<'_>,
     ) -> Self::Result;
+
+    /// Like [`Self::result`], but writes the result into `out` instead of returning it.
+    ///
+    /// The default implementation calls [`Self::result`]; implementations can override it to
+    /// construct the result in place.
+    #[inline]
+    fn result_into(
+        self, features: CpuFeatures, gpregs: &GpRegs, debug_regs: &DebugRegs, extended_regs: &ExtendedRegs,
+        memory: ResultMemoryAccess<'_>, out: &mut std::mem::MaybeUninit<Self::Result>,
+    ) where
+        Self: Sized,
+    {
+        out.write(self.result(features, gpregs, debug_regs, extended_regs, memory));
+    }
 }
 
 pub struct ObserveIter<'observer, R, I> {
@@ -842,10 +964,14 @@ pub struct ObserveIter<'observer, R, I> {
 impl<R: ObservationRequest, I: Iterator<Item = R>> Iterator for ObserveIter<'_, R, I> {
     type Item = R::Result;
 
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lower, upper) = self.requests.size_hint();
+        let queued = self.queue.len();
+        (lower + queued, upper.map(|u| u + queued))
+    }
+
     fn next(&mut self) -> Option<Self::Item> {
-        let features = CpuFeatures {
-            avx2: self.observer.layout().avx256.available,
-        };
+        let features = self.observer.cached_features;
 
         while !self.observer.queue_full() {
             if let Some(mut request) = self.requests.next() {
