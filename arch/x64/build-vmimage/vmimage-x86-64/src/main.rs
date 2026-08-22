@@ -418,17 +418,30 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     serial_println!("Control frame initialized");
 
+    // `Queue::new` returns `None` when a control frame has `num_command_frames == 0`
+    // (shared memory not set up correctly). Collecting into `Option<Vec<_>>` yields
+    // `None` if any queue is unusable, which we route to the same self-benchmark
+    // fallback as `Incoming::new` failing — rather than dividing by zero on the
+    // first poll.
     let mut queues = control_frames.into_iter().map(|(addr, size)| unsafe {
         Queue::new(addr.as_mut_ptr(), size as usize)
-    }).collect::<Vec<_>>();
+    }).collect::<Option<Vec<_>>>();
 
     serial_println!("Resetting timer");
     reset_timer();
 
     let allowed_component_bitmap = 0b1 | (sse as u64) << 1 | (avx as u64) << 2;
-    
-    match Incoming::new(&mut queues) {
-        Ok(mut queue) => {
+
+    let incoming = match queues.as_mut() {
+        Some(queues) => Incoming::new(queues).ok(),
+        None => {
+            serial_println!("Shared memory has not been set up correctly. `num_command_frames` cannot be 0.");
+            None
+        },
+    };
+
+    match incoming {
+        Some(mut queue) => {
             let translator = queue.offset_translator();
             let mut obs_mapper = ObsMapper {
                 qemu_cache_invalidate: true,
@@ -472,7 +485,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 }
             }
         }
-        Err(()) => {
+        None => {
             serial_println!("Shared memory is not set up correctly.");
             serial_println!("Starting self-benchmark");
 

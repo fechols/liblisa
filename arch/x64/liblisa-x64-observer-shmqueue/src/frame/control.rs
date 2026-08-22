@@ -137,10 +137,15 @@ impl ControlFrame<'_, Host> {
     /// If the command queue is empty, the observer is waiting for us to fill the command frame pointed to by `current`.
     /// If the command queue is not empty, the observer is currently processing the command frame pointed to by `current`.
     /// `current` is updated *after* the command frame itself has been updated.
-    /// The command frame `self.current() - 1` is guaranteed to not be modified as long as `next` < `self.current() - 1`.
+    ///
+    /// This is the raw atomic load **without** any modulo against the
+    /// shared-memory `num_command_frames` (which is guest-writable and therefore
+    /// untrusted). Callers must wrap the result against a trusted, host-cached
+    /// frame count (the value cached in `Queue` at construction). This avoids a
+    /// guest-triggerable divide-by-zero on the host poll path.
     #[inline]
-    pub fn current(&self) -> u32 {
-        self.data.current.load(Ordering::Acquire) % self.data.num_command_frames
+    pub fn current_raw(&self) -> u32 {
+        self.data.current.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -150,9 +155,13 @@ impl ControlFrame<'_, Host> {
 }
 
 impl ControlFrame<'_, Client> {
+    /// Returns the next empty command frame index as a raw atomic load, **without**
+    /// any modulo against the shared-memory `num_command_frames` (which is
+    /// untrusted). Callers must wrap the result against a trusted, cached frame
+    /// count, mirroring `current_raw` on the host side.
     #[inline]
-    pub fn next(&self) -> u32 {
-        self.data.next.load(Ordering::Acquire) % self.data.num_command_frames
+    pub fn next_raw(&self) -> u32 {
+        self.data.next.load(Ordering::Acquire)
     }
 
     #[inline]

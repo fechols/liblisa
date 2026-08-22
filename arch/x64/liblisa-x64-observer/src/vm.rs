@@ -513,9 +513,13 @@ impl Vm {
         (0..self.num_queues).map(|index| {
             let page_frame_start = self.queue_byte_size * self.num_queues;
             // SAFETY: We created the shmem in new(), and set it to this exact size
-            let queue = unsafe { Queue::new(self.mem.as_ptr().add(index * self.queue_byte_size), self.queue_byte_size) };
+            // We wrote a non-zero `num_command_frames` into every control frame in
+            // `start()` before launching the VM, so `Queue::new` returning `None`
+            // here would mean a host-side setup bug; fail loudly.
+            let queue = unsafe { Queue::new(self.mem.as_ptr().add(index * self.queue_byte_size), self.queue_byte_size) }
+                .expect("num_command_frames must be non-zero; shared memory is not set up correctly");
             VmObserver {
-                max_len: queue.control_frame().num_command_frames() as usize - 1,
+                max_len: queue.num_command_frames() as usize - 1,
                 queue,
                 process: self.process.clone(),
                 next_command_frame: 0,
@@ -596,7 +600,7 @@ impl std::fmt::Debug for VmObserver {
         f.debug_struct("VmObserver")
             .field("process", &self.process.id())
             .field("next_command_frame", &self.next_command_frame)
-            .field("num_command_frames", &self.queue.control_frame().num_command_frames())
+            .field("num_command_frames", &self.queue.num_command_frames())
             .field("num_queued", &self.num_queued)
             .field("page_frames_allocated", &self.page_frames_allocated)
             .field("next_page_frame", &self.next_page_frame)
@@ -674,7 +678,7 @@ impl VmObserver {
         // Do not save SSE, AVX & x87 registers unless we explicitly request it
         frame.save_extended_registers = header.xstate_bv;
 
-        let next = (self.next_command_frame + 1) % self.queue.control_frame().num_command_frames();
+        let next = (self.next_command_frame + 1) % self.queue.num_command_frames();
         self.queue.control_frame().update_next(next);
         // println!("next = {}", next);
         self.next_command_frame = next;
@@ -687,7 +691,10 @@ impl VmObserver {
         // println!("{:?}", self.queue);
         match self.queue.try_dequeue() {
             Some(o) => {
-                self.page_frames_allocated -= o.memory_mappings.len();
+                // `len()` is clamped to a sane maximum, but a corrupted (yet still
+                // in-range) count read back from the guest could still over-count
+                // here, so saturate rather than risk underflowing the allocator.
+                self.page_frames_allocated = self.page_frames_allocated.saturating_sub(o.memory_mappings.len());
                 self.num_queued -= 1;
                 Some((&*o, &self.page_mapper))
             },

@@ -1,7 +1,6 @@
 //! Types representing the command frames.
 
 use core::arch::asm;
-use core::intrinsics::transmute;
 use core::mem::size_of;
 
 use static_assertions::const_assert_eq;
@@ -48,8 +47,12 @@ impl MemoryMapping {
 
     #[inline]
     pub fn permissions(&self) -> Permissions {
-        // SAFETY: As long as the host never writes incorrect permissions, the packed_page_info will always contain valid Permissions
-        unsafe { transmute::<u8, Permissions>((self.packed_page_info >> 52) as u8) }
+        match (self.packed_page_info >> 52) as u8 {
+            0 => Permissions::Executable,
+            1 => Permissions::Read,
+            2 => Permissions::ReadWrite,
+            v => unreachable!("invalid permissions value in packed_page_info: {v}"),
+        }
     }
 
     #[inline]
@@ -75,12 +78,16 @@ impl MemoryMappings {
 
     #[inline]
     pub fn active(&self) -> &[MemoryMapping] {
-        &self.0[..self.1 as usize]
+        &self.0[..self.len()]
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.1 as usize
+        // `self.1` is read back from shared memory and can be corrupted by the
+        // instruction under test (or a malfunctioning CPU) scribbling on the
+        // command frame. The backing array is always `MAX_LEN` entries, so clamp
+        // the count to stay in-bounds instead of panicking on the hot result path.
+        (self.1 as usize).min(Self::MAX_LEN)
     }
 
     #[must_use]
@@ -93,6 +100,11 @@ impl MemoryMappings {
     pub fn recycle(&mut self, iter: impl Iterator<Item = MemoryMapping>) {
         let mut count = 0;
         for mapping in iter {
+            debug_assert!(
+                count < Self::MAX_LEN,
+                "MemoryMappings overflow: too many mappings (max {})",
+                Self::MAX_LEN
+            );
             self.0[count] = mapping;
             count += 1;
         }
@@ -107,6 +119,11 @@ impl FromIterator<MemoryMapping> for MemoryMappings {
         let mut mappings = [MemoryMapping::empty(); 64];
         let mut count = 0;
         for mapping in iter {
+            debug_assert!(
+                count < MemoryMappings::MAX_LEN,
+                "MemoryMappings overflow: too many mappings (max {})",
+                MemoryMappings::MAX_LEN
+            );
             mappings[count] = mapping;
             count += 1;
         }
@@ -282,5 +299,31 @@ impl CommandFrame {
             memory_mappings: MemoryMappings::from_iter(memory_mappings),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_and_len_clamp_corrupt_count() {
+        let mut m = MemoryMappings([MemoryMapping::empty(); MemoryMappings::MAX_LEN], 0);
+
+        // A count read back from shared memory that exceeds the backing array
+        // (e.g. a guest/CPU scribbled the command frame) must be clamped, not
+        // panic the host on the result path.
+        m.1 = 200;
+        assert_eq!(m.len(), MemoryMappings::MAX_LEN);
+        assert_eq!(m.active().len(), MemoryMappings::MAX_LEN);
+
+        // In-range counts are unaffected.
+        m.1 = 10;
+        assert_eq!(m.len(), 10);
+        assert_eq!(m.active().len(), 10);
+
+        m.1 = MemoryMappings::MAX_LEN as u8;
+        assert_eq!(m.len(), MemoryMappings::MAX_LEN);
+        assert_eq!(m.active().len(), MemoryMappings::MAX_LEN);
     }
 }
