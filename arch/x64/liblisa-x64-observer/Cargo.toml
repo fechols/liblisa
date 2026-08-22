@@ -29,7 +29,7 @@ harness = false
 itertools = "0.12.0"
 log = "0.4"
 nix = { version = "0.27.1", features = ["process", "signal", "sched"] }
-liblisa = { version = "0.3.0", path = "../../../liblisa" }
+liblisa = { version = "0.3.0", path = "../../../liblisa", default-features = false }
 shared_memory = "0.12.4"
 rand = "0.9"
 tempfile = "3.3"
