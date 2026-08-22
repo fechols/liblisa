@@ -6,6 +6,7 @@ use std::iter::{Fuse, once};
 use std::mem::ManuallyDrop;
 use std::ops::{Index, Range};
 use std::os::unix::prelude::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -351,6 +352,86 @@ pub enum StartVmError {
 
     #[error("qemu exited early with status {}: {}", .status, .stdout)]
     QemuEaryExit { status: ExitStatus, stdout: String },
+
+    #[error("qemu initialization timed out after {timeout_secs}s: {stdout}")]
+    QemuInitTimeout { timeout_secs: u64, stdout: String },
+
+    #[error("LIBLISA_QEMU_PATH must be an absolute path, got: {}", .0)]
+    QemuPathNotAbsolute(String),
+
+    #[error("could not find qemu-system-x86_64 on PATH; set LIBLISA_QEMU_PATH to an absolute path")]
+    QemuNotFound,
+}
+
+/// Resolve the QEMU binary to an absolute path before spawning it.
+///
+/// If `LIBLISA_QEMU_PATH` is set it must be absolute: a relative or bare name
+/// would be resolved against `$PATH` at spawn time, which is vulnerable to PATH
+/// hijacking — a real concern under the privileged / pre-boot use cases. If it is
+/// unset, `qemu-system-x86_64` is resolved against `$PATH` to an absolute path
+/// here, so the chosen binary is pinned (and logged by the caller) rather than
+/// selected implicitly by `Command` at spawn time. Relative `$PATH` entries are
+/// ignored.
+fn resolve_qemu_path() -> Result<PathBuf, StartVmError> {
+    if let Some(p) = std::env::var_os("LIBLISA_QEMU_PATH") {
+        let path = PathBuf::from(&p);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+        return Err(StartVmError::QemuPathNotAbsolute(path.display().to_string()));
+    }
+
+    let paths = std::env::var_os("PATH").ok_or(StartVmError::QemuNotFound)?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join("qemu-system-x86_64"))
+        // Skip relative `$PATH` entries (the PATH-hijack vector) and require an
+        // actually-executable regular file, mirroring how a shell resolves a
+        // command rather than selecting a non-executable shadow that then fails
+        // at spawn time.
+        .find(|candidate| candidate.is_absolute() && is_executable_file(candidate))
+        .ok_or(StartVmError::QemuNotFound)
+}
+
+/// Parses the value of `LIBLISA_QEMU_MEM` into a QEMU `-m` argument. Accepts a
+/// bare integer (interpreted as MiB, matching QEMU's own default unit) or an
+/// integer with an `M`/`G` suffix. Returns `None` for anything malformed —
+/// including zero — so the caller falls back to the built-in default rather
+/// than handing QEMU an invalid argument.
+fn parse_qemu_mem(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (digits, suffix) = match s.chars().next_back() {
+        Some(c @ ('M' | 'm' | 'G' | 'g')) => (&s[..s.len() - 1], Some(c.to_ascii_uppercase())),
+        _ => (s, None),
+    };
+    let value: u64 = digits.trim().parse().ok()?;
+    if value == 0 {
+        return None;
+    }
+    match suffix {
+        Some('G') => Some(format!("{value}G")),
+        // Bare integer or explicit `M` suffix: MiB.
+        _ => Some(format!("{value}M")),
+    }
+}
+
+/// The guest RAM size for QEMU's `-m` flag: the `LIBLISA_QEMU_MEM` override if
+/// valid, else the 512M default. Mirrors the `LIBLISA_QEMU_CPU` override.
+fn resolve_qemu_mem() -> String {
+    match std::env::var("LIBLISA_QEMU_MEM") {
+        Ok(raw) => parse_qemu_mem(&raw).unwrap_or_else(|| {
+            log::warn!("ignoring malformed LIBLISA_QEMU_MEM={raw:?}; using default 512M");
+            String::from("512M")
+        }),
+        Err(_) => String::from("512M"),
+    }
+}
+
+/// Whether `path` is a regular file with at least one execute bit set.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 impl VmOptions {
@@ -359,8 +440,9 @@ impl VmOptions {
     }
 
     fn launch_vm_process(&self, bootdisk_file: NamedTempFile, name: String, mem: &Shmem) -> Result<Child, StartVmError> {
-        let qemu_path = std::env::var("LIBLISA_QEMU_PATH").unwrap_or(String::from("qemu-system-x86_64"));
-        let mut cmd = Command::new(qemu_path);
+        let qemu_path = resolve_qemu_path()?;
+        log::info!("Launching QEMU binary: {}", qemu_path.display());
+        let mut cmd = Command::new(&qemu_path);
         let cpu = std::env::var("LIBLISA_QEMU_CPU").unwrap_or(String::from("host"));
         let enable_kvm = {
             let enable_kvm = std::env::var("LIBLISA_QEMU_ENABLE_KVM").unwrap_or(String::from("1"));
@@ -370,12 +452,13 @@ impl VmOptions {
             let nocapture = std::env::var("LIBLISA_NOCAPTURE").unwrap_or(String::from("0"));
             nocapture != "0" && nocapture != "no" && nocapture != "off"
         };
+        let guest_mem = resolve_qemu_mem();
         cmd.args([
             "-drive",
             &format!("format=raw,file={}", bootdisk_file.path().display()),
             "--no-reboot",
             "-m",
-            "512M",
+            &guest_mem,
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-device",
@@ -423,7 +506,23 @@ impl VmOptions {
         };
 
         // When the observer is initialised, it resets `current` to 0.
+        const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+        let init_start = std::time::Instant::now();
+
         while current.load(Ordering::Acquire) == u32::MAX {
+            if init_start.elapsed() > INIT_TIMEOUT {
+                process.kill().ok();
+                fs::remove_file(format!("/dev/shm/{}", mem.get_os_id())).ok();
+                let mut stdout = String::new();
+                if let Some(s) = process.stdout.as_mut() {
+                    s.read_to_string(&mut stdout).ok();
+                }
+                return Err(StartVmError::QemuInitTimeout {
+                    timeout_secs: INIT_TIMEOUT.as_secs(),
+                    stdout,
+                });
+            }
+
             if let Some(status) = process.try_wait().unwrap() {
                 // Make sure to clean up the shared memory file we created before panicking
                 fs::remove_file(format!("/dev/shm/{}", mem.get_os_id())).ok();
@@ -1012,5 +1111,37 @@ impl<R: ObservationRequest, I: Iterator<Item = R>> Iterator for ObserveIter<'_, 
 impl<R, I> Drop for ObserveIter<'_, R, I> {
     fn drop(&mut self) {
         self.observer.discard_pending()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_qemu_mem;
+
+    #[test]
+    fn bare_integer_is_mib() {
+        assert_eq!(parse_qemu_mem("64"), Some("64M".to_owned()));
+        assert_eq!(parse_qemu_mem("512"), Some("512M".to_owned()));
+        assert_eq!(parse_qemu_mem(" 48 "), Some("48M".to_owned()));
+    }
+
+    #[test]
+    fn suffixes_are_honored_case_insensitively() {
+        assert_eq!(parse_qemu_mem("64M"), Some("64M".to_owned()));
+        assert_eq!(parse_qemu_mem("64m"), Some("64M".to_owned()));
+        assert_eq!(parse_qemu_mem("1G"), Some("1G".to_owned()));
+        assert_eq!(parse_qemu_mem("2g"), Some("2G".to_owned()));
+    }
+
+    #[test]
+    fn malformed_values_are_rejected() {
+        assert_eq!(parse_qemu_mem(""), None);
+        assert_eq!(parse_qemu_mem("0"), None);
+        assert_eq!(parse_qemu_mem("0M"), None);
+        assert_eq!(parse_qemu_mem("abc"), None);
+        assert_eq!(parse_qemu_mem("64K"), None); // K not supported
+        assert_eq!(parse_qemu_mem("6.4G"), None);
+        assert_eq!(parse_qemu_mem("-5"), None);
+        assert_eq!(parse_qemu_mem("M"), None);
     }
 }
