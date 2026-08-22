@@ -5,7 +5,7 @@ use liblisa_x64_observer::vm::{
     PageAllocator, Permissions, ResultMemoryAccess, Vm, XsaveLegacyArea,
 };
 use rand::Rng;
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 
 const INSTR_ADD_DL_DL: &[u8] = &[0x00, 0xd2, 0xcc];
 const INSTR_ADD_BL_DL: &[u8] = &[0x00, 0xd3, 0xcc];

@@ -6,7 +6,7 @@ use liblisa_x64_observer::vm::{
     PageAllocator, Permissions, ResultMemoryAccess, Vm, XsaveLegacyArea,
 };
 use rand::Rng;
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 
 const INSTR_ADD_RAX_EAX_33: &[u8] = &[0x01, 0x04, 0x05, 0x00, 0x00, 0x00, 0x33, 0xcc];
 const INSTR_ADD_RAX_EAX_32: &[u8] = &[0x01, 0x04, 0x05, 0x00, 0x00, 0x00, 0x32, 0xcc];
