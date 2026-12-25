@@ -105,6 +105,61 @@ pub struct WriteOrdering {
     pub output_index_order: Vec<usize>,
 }
 
+/// The order in which `count` outputs are written once every ordering in `orderings` has
+/// been applied: `result[position]` is the index of the output written at that position.
+/// Outputs that an ordering names keep the positions they hold between them and only trade
+/// places; everything else stays where it was declared.
+fn write_order<'a>(count: usize, orderings: impl Iterator<Item = &'a [usize]>) -> Vec<usize> {
+    let mut order = (0..count).collect::<Vec<_>>();
+    for ordering in orderings {
+        let wanted = ordering
+            .iter()
+            .copied()
+            .filter(|&index| index < count)
+            .unique()
+            .collect::<Vec<_>>();
+        let slots = (0..count)
+            .filter(|&position| wanted.contains(&order[position]))
+            .collect::<Vec<_>>();
+        for (slot, index) in slots.into_iter().zip(wanted) {
+            order[slot] = index;
+        }
+    }
+
+    order
+}
+
+impl<A: Arch, C: Computation> Encoding<A, C> {
+    /// Executes the dataflows of the encoding on `state`, like
+    /// [`Dataflows::execute_with_parts`], but writes the outputs in the order that
+    /// [`Self::write_ordering`] prescribes for `part_values`.
+    ///
+    /// `part_values` are the values of the parts of *this* encoding (an empty or shorter
+    /// slice is fine for parts that no immediate or write ordering refers to, which is the
+    /// case after [`Self::instantiate_partially`] with every part filled in: the orderings
+    /// that survive instantiation no longer depend on any part and all apply).
+    pub fn execute_with_parts(&self, state: &mut crate::state::SystemState<A>, part_values: &[u64]) {
+        let applicable = self
+            .write_ordering
+            .iter()
+            .filter(|ordering| {
+                ordering
+                    .part_values
+                    .iter()
+                    .enumerate()
+                    .all(|(index, wanted)| match (wanted, part_values.get(index)) {
+                        (Some(wanted), Some(actual)) => wanted == actual,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    })
+            })
+            .map(|ordering| ordering.output_index_order.as_slice());
+        let order = write_order(self.dataflows.outputs.len(), applicable);
+
+        self.dataflows.execute_with_parts_in_order(state, part_values, order)
+    }
+}
+
 impl<A: Arch, C> Encoding<A, C> {
     /// Returns the instruction corresponding to the provided part values, **without checking whether the provided part values are valid.**
     ///
@@ -2592,7 +2647,7 @@ pub enum RestrictError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImmBitOrder, MappingOrBitOrder};
+    use super::{ImmBitOrder, MappingOrBitOrder, write_order};
     use crate::arch::Arch;
     use crate::arch::fake::*;
     use crate::encoding::dataflows::{MemoryAccess, MemoryAccesses};
@@ -3160,6 +3215,21 @@ mod tests {
             },
             write_ordering: Vec::new(),
         }
+    }
+
+    #[test]
+    pub fn write_order_applies_recorded_orderings() {
+        // No ordering: declaration order.
+        assert_eq!(write_order(4, std::iter::empty()), [0, 1, 2, 3]);
+        assert_eq!(write_order(3, [&[][..]].into_iter()), [0, 1, 2]);
+        // Only the named outputs trade places.
+        assert_eq!(write_order(4, [&[2, 1][..]].into_iter()), [0, 2, 1, 3]);
+        assert_eq!(write_order(4, [&[1, 2][..]].into_iter()), [0, 1, 2, 3]);
+        // Several orderings compose, and applying one twice changes nothing more.
+        assert_eq!(write_order(5, [&[2, 1][..], &[4, 3][..]].into_iter()), [0, 2, 1, 4, 3]);
+        assert_eq!(write_order(3, [&[2, 1][..], &[2, 1][..]].into_iter()), [0, 2, 1]);
+        // Out-of-range and repeated indices are ignored; the result stays a permutation.
+        assert_eq!(write_order(2, [&[7, 1, 0, 1][..]].into_iter()), [1, 0]);
     }
 
     #[test]

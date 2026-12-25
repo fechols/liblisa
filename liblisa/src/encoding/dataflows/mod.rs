@@ -259,6 +259,26 @@ impl<A: Arch, C> Dataflows<A, C> {
     where
         C: Computation,
     {
+        self.execute_with_parts_in_order(state, part_values, 0..self.outputs.len())
+    }
+
+    /// Like [`Self::execute_with_parts`], but writes the outputs in the order given by
+    /// `order` (indices into [`Self::outputs`]) instead of in declaration order.
+    ///
+    /// Every output is still computed from the state as it was before execution; only
+    /// the order of the writes changes. That order matters when two outputs can be the
+    /// same location and neither is an identity write, e.g. `mulx r, r, m` with one
+    /// register as both destinations: the write that lands last decides the result.
+    /// [`Encoding::execute_with_parts`](super::Encoding::execute_with_parts) derives
+    /// `order` from the encoding's recorded write orderings.
+    ///
+    /// Indices that are out of range are ignored, and an output is written at most once,
+    /// at its first position in `order`. Outputs that `order` does not name are not written.
+    pub fn execute_with_parts_in_order(
+        &self, state: &mut SystemState<A>, part_values: &[u64], order: impl IntoIterator<Item = usize>,
+    ) where
+        C: Computation,
+    {
         let memory_addresses = self
             .addresses
             .iter()
@@ -298,7 +318,11 @@ impl<A: Arch, C> Dataflows<A, C> {
             })
             .collect::<Vec<_>>();
 
-        for (target, value, original) in outputs {
+        let mut outputs = outputs.into_iter().map(Some).collect::<Vec<_>>();
+        for index in order {
+            let Some((target, value, original)) = outputs.get_mut(index).and_then(Option::take) else {
+                continue;
+            };
             match target {
                 Dest::Reg(..) if value == original => (),
                 Dest::Mem(index, size) => {
@@ -668,6 +692,58 @@ mod tests {
         let dataflows = dataflows_with_immediate();
         let mut state = state_with_r1(5, MemoryState::new(std::iter::empty()));
         dataflows.execute_with_parts(&mut state, &[]);
+    }
+
+    #[test]
+    fn execute_with_parts_in_order_decides_which_aliased_write_wins() {
+        // Two outputs target R0 and neither is an identity write: `R0 := R1 + R2` and
+        // `R0 := R1` (the shape of `mulx r, r, m` with one register as both destinations).
+        let dataflows = Dataflows::<FakeArch, AddressComputation> {
+            addresses: MemoryAccesses {
+                instr: Instruction::new(&[0x00]),
+                memory: Vec::new(),
+                use_trap_flag: false,
+            },
+            outputs: vec![
+                Dataflow {
+                    target: Dest::Reg(R0, Size::qword()),
+                    inputs: Inputs::sorted(vec![Dest::Reg(R1, Size::qword()).into(), Dest::Reg(R2, Size::qword()).into()]),
+                    computation: Some(AddressComputation::unscaled_sum(2)),
+                    unobservable_external_inputs: false,
+                },
+                Dataflow {
+                    target: Dest::Reg(R0, Size::qword()),
+                    inputs: Inputs::sorted(vec![Dest::Reg(R1, Size::qword()).into()]),
+                    computation: Some(AddressComputation::unscaled_sum(1)),
+                    unobservable_external_inputs: false,
+                },
+            ],
+            found_dependent_bytes: false,
+        };
+        let run = |order: &[usize]| {
+            let mut state = state_with_r1(3, MemoryState::new(std::iter::empty()));
+            set_reg(&mut state, R0, 100);
+            set_reg(&mut state, R2, 4);
+            dataflows.execute_with_parts_in_order(&mut state, &[], order.iter().copied());
+            match state.get_dest(&Dest::Reg(R0, Size::qword())) {
+                Value::Num(n) => n,
+                Value::Bytes(_) => unreachable!(),
+            }
+        };
+
+        // The last write wins, and both are computed from the initial state.
+        assert_eq!(run(&[0, 1]), 3);
+        assert_eq!(run(&[1, 0]), 7);
+        // Out-of-range and repeated indices are ignored; unnamed outputs are not written.
+        assert_eq!(run(&[1, 9, 0, 1]), 7);
+        assert_eq!(run(&[0]), 7);
+        assert_eq!(run(&[]), 100);
+
+        // Declaration order is what `execute_with_parts` uses.
+        let mut state = state_with_r1(3, MemoryState::new(std::iter::empty()));
+        set_reg(&mut state, R2, 4);
+        dataflows.execute_with_parts(&mut state, &[]);
+        assert_eq!(state.get_dest(&Dest::Reg(R0, Size::qword())), Value::Num(3));
     }
 
     #[test]
